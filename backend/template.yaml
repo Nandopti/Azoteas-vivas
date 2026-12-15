@@ -1,0 +1,233 @@
+# ============================================================================
+# template.yaml — Backend de Azotea Viva con AWS SAM
+# ============================================================================
+# QUÉ ES ESTO
+#   La "receta" completa del backend. Con UN comando (sam deploy) AWS crea:
+#   Cognito (login Google), API Gateway, 4 Lambdas Python, DynamoDB, S3,
+#   EventBridge Scheduler (recordatorio diario) y permisos IAM mínimos.
+#   Esto es Infraestructura como Código: repetir el despliegue = mismo
+#   resultado, sin clics en la consola.
+#
+# ANTES DE DESPLEGAR (lo que SOLO tú puedes crear, ver README):
+#   1. ID y secreto de cliente de Google (Google Cloud Console).
+#   2. Correo verificado en SES para enviar recordatorios.
+#   3. URL pública de tu página en Amplify (para el regreso del login).
+# Esos tres datos se pasan como parámetros; aquí NO hay credenciales reales.
+# ============================================================================
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31   # le dice a CloudFormation: "esto es SAM"
+Description: Azotea Viva - backend serverless (Cognito, API, Lambda, DynamoDB, S3, SES)
+
+# ----------------------------------------------------------------------------
+# PARÁMETROS: datos que tú aportas al desplegar (sam deploy --guided te los pide)
+# ----------------------------------------------------------------------------
+Parameters:
+  GoogleClientId:
+    Type: String
+    Description: ID de cliente OAuth de Google (lo creas en Google Cloud Console)
+  GoogleClientSecret:
+    Type: String
+    NoEcho: true          # NoEcho = AWS no lo muestra en pantalla ni en logs
+    Description: Secreto de cliente OAuth de Google
+  UrlPagina:
+    Type: String
+    Description: URL pública de tu página en Amplify, ej. https://main.xxxx.amplifyapp.com
+  CorreoRemitente:
+    Type: String
+    Description: Correo verificado en SES desde el que salen los recordatorios
+
+# ----------------------------------------------------------------------------
+# GLOBALS: ajustes que comparten todas las Lambdas
+# ----------------------------------------------------------------------------
+Globals:
+  Function:
+    Runtime: python3.12     # lenguaje de las Lambdas
+    Timeout: 15             # segundos máximo por ejecución
+    MemorySize: 256         # MB; suficiente y barato para esta app
+
+Resources:
+  # ==========================================================================
+  # IDENTIDAD: Amazon Cognito con login de Google (federación)
+  # Cognito es el portero: el usuario entra con Google y Cognito emite el
+  # token (JWT) que API Gateway valida en cada llamada.
+  # ==========================================================================
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: azotea-viva-usuarios
+      UsernameAttributes: [email]     # el correo identifica al usuario
+      AutoVerifiedAttributes: [email]
+
+  # Proveedor Google dentro de Cognito: aquí entran tu ID y secreto.
+  GoogleIdP:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Properties:
+      UserPoolId: !Ref UserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: !Ref GoogleClientSecret
+        authorize_scopes: openid email profile
+      AttributeMapping:
+        email: email
+        username: sub
+
+  # Cliente de la app web: define a dónde regresa el usuario tras el login.
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    DependsOn: GoogleIdP
+    Properties:
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false            # app pública de navegador: sin secreto
+      SupportedIdentityProviders: [Google]
+      AllowedOAuthFlows: [implicit]    # token directo al navegador
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs: [!Ref UrlPagina]   # regreso tras login (debe coincidir exacto)
+      LogoutURLs: [!Ref UrlPagina]
+
+  # Dominio de las pantallas de login de Cognito (va en config.js).
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Sub 'azotea-viva-${AWS::AccountId}'
+
+  # ==========================================================================
+  # DATOS: DynamoDB (bitácora/avances) y S3 (fotos/contenido)
+  # ==========================================================================
+  TablaHuerto:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: azotea-viva-datos
+      BillingMode: PAY_PER_REQUEST   # pagas por uso; en capa gratuita ~$0
+      AttributeDefinitions:
+        - { AttributeName: usuario, AttributeType: S }    # ID de Cognito
+        - { AttributeName: fecha_id, AttributeType: S }   # fecha + id único
+      KeySchema:
+        - { AttributeName: usuario, KeyType: HASH }       # partición por usuario
+        - { AttributeName: fecha_id, KeyType: RANGE }     # orden por fecha
+
+  BucketContenido:
+    Type: AWS::S3::Bucket
+    Properties:
+      # Privado por defecto: fotos de progreso y contenido educativo
+      # (enciclopedia, nutrientes, seguridad alimenticia).
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ==========================================================================
+  # API: API Gateway HTTP API con autorizador JWT de Cognito
+  # Toda ruta exige token válido, EXCEPTO /clima (dato público).
+  # ==========================================================================
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:               # permite que tu página llame a la API
+        AllowOrigins: [!Ref UrlPagina]
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [Content-Type, Authorization]
+      Auth:
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              # Emisor: tu User Pool. Audiencia: tu cliente web.
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+              audience: [!Ref UserPoolClient]
+        DefaultAuthorizer: CognitoJwt  # por defecto, todo pide login
+
+  # ==========================================================================
+  # CÓMPUTO: las 4 Lambdas en Python (código comentado en lambdas/)
+  # Cada una con SOLO los permisos que necesita (IAM mínimo privilegio).
+  # ==========================================================================
+  LambdaRiego:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/riego/
+      Handler: app.handler
+      Description: Calculadora de riego paso a paso (cálculo puro, sin BD)
+      Events:
+        ApiRiego:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Path: /riego, Method: POST }
+
+  LambdaBitacora:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/bitacora/
+      Handler: app.handler
+      Description: Guarda y lee la bitácora del usuario en DynamoDB
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TablaHuerto
+      Policies:
+        # Solo leer/escribir en ESTA tabla, nada más.
+        - DynamoDBCrudPolicy: { TableName: !Ref TablaHuerto }
+      Events:
+        ApiBitacoraGet:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Path: /bitacora, Method: GET }
+        ApiBitacoraPost:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Path: /bitacora, Method: POST }
+
+  LambdaClima:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/clima/
+      Handler: app.handler
+      Description: Clima Open-Meteo + recomendación (ruta pública)
+      Events:
+        ApiClima:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /clima
+            Method: GET
+            Auth: { Authorizer: NONE }   # el clima no necesita login
+
+  LambdaRecordatorios:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/recordatorios/
+      Handler: app.handler
+      Description: Correo diario de riego según clima (EventBridge + SES)
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TablaHuerto
+          SES_FROM: !Ref CorreoRemitente
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref TablaHuerto }
+        - Statement:                     # solo enviar correo con SES
+            Effect: Allow
+            Action: [ses:SendEmail]
+            Resource: '*'
+      Events:
+        Diario:
+          Type: ScheduleV2               # EventBridge Scheduler
+          Properties:
+            # Cada día 7:00 am hora de la Ciudad de México
+            ScheduleExpression: cron(0 7 * * ? *)
+            ScheduleExpressionTimezone: America/Mexico_City
+
+# ----------------------------------------------------------------------------
+# SALIDAS: lo que sam deploy te imprime al terminar.
+# ApiUrl, CognitoDomain y CognitoClientId se pegan en frontend/config.js.
+# ----------------------------------------------------------------------------
+Outputs:
+  ApiUrl:
+    Description: Pega esto en frontend/config.js como API_URL
+    Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.amazonaws.com'
+  CognitoDomain:
+    Description: Pega esto en frontend/config.js como COGNITO_DOMAIN
+    Value: !Sub '${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com'
+  CognitoClientId:
+    Description: Pega esto en frontend/config.js como COGNITO_CLIENT_ID
+    Value: !Ref UserPoolClient
+  BucketContenido:
+    Description: Bucket S3 para fotos y contenido educativo
+    Value: !Ref BucketContenido
