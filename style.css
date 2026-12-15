@@ -1,0 +1,24 @@
+/* ============================================================================
+   style.css — Estilos extra de la versión adaptada
+   El estilo principal vive dentro de index.html. Paleta (logo AWS de Naan):
+   degradado azul -> morado -> magenta, con los TONOS MORADOS como color
+   principal. Las variables están en index.html (--azul, --morado, --magenta,
+   --grad). Este archivo solo agrega lo nuevo: pestañas y aviso de modo demo.
+   ============================================================================ */
+
+/* Vista por pestañas: la sección que no es la activa se oculta por completo.
+   Así la web no es una hoja larga con scroll: se navega por pestañas. */
+.tab-view[hidden] {
+  display: none !important;
+}
+
+/* Pestaña activa en el menú: degradado azul->morado->magenta del logo,
+   para saber de un vistazo dónde estás. */
+.nav-in a.is-active {
+  background: var(--grad);
+  color: #ffffff;
+}
+.nav-in a.nav-cta.is-active {
+  background: var(--grad);
+  color: #ffffff;
+}
