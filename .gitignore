@@ -1,0 +1,7 @@
+# No subir a GitHub: credenciales, artefactos de SAM y basura local
+.aws-sam/
+samconfig.toml
+.env
+*.zip
+__pycache__/
+.DS_Store

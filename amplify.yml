@@ -1,0 +1,19 @@
+# ============================================================
+# amplify.yml — Receta de publicación para AWS Amplify Hosting
+# ============================================================
+# Para qué sirve: cuando conectas este repo a Amplify, Amplify
+# lee este archivo y sabe que la página vive en la carpeta
+# frontend/ (no en la raíz). Así no tienes que mover nada.
+# No hay paso de compilación: es HTML/CSS/JS directo.
+version: 1
+frontend:
+  phases:
+    build:
+      commands:
+        - echo "Sin compilación, publicando frontend/ tal cual"
+  artifacts:
+    baseDirectory: frontend
+    files:
+      - '**/*'
+  cache:
+    paths: []
